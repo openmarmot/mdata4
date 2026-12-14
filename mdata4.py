@@ -35,15 +35,18 @@ import time
 path_to_editor = '/usr/bin/vim'
 
 # version number to make it easier to tell what code version you are running
-mdata_version = 4.3
+mdata_version = 4.4
 
 
 
 IDLE_TIMEOUT_SEC = 30
 
-# on-disk format v2: scrypt + HMAC-SHA256-CTR + HMAC-SHA256 (encrypt-then-mac)
+# on-disk format v3: scrypt + HMAC-SHA256-CTR + HMAC-SHA256 (encrypt-then-mac)
+# MAC input is role || header || nonce || ciphertext (role is b'otp' or b'vault').
+# v2 files have no role in the MAC; a successful unlock rewrites them as v3.
 MAGIC = b'MDATA4'
-FORMAT_VERSION = 2
+FORMAT_VERSION = 3
+LEGACY_FORMAT_VERSION = 2
 SALT_LEN = 16
 NONCE_LEN = 16
 TAG_LEN = 32
@@ -52,6 +55,7 @@ SCRYPT_N_LOG2 = 16
 SCRYPT_R = 8
 SCRYPT_P = 1
 SCRYPT_MAXMEM = 256 * 1024 * 1024
+MAX_DATA_FILE_BYTES = 1024 * 1024
 
 # magic, version, n_log2, r, p  then salt
 _PREFIX = struct.Struct('!6sBBBB')
@@ -185,8 +189,21 @@ def deserialize_lines(blob):
 
 
 #------------------------------------------------------------------------------
-def encrypt_data_array(data, passphrase):
+def file_role(file_name):
+    '''role label bound into the MAC so otp and vault blobs are not interchangeable'''
+    base = os.path.basename(file_name)
+    if base == os.path.basename(OTP_FILE_NAME):
+        return b'otp'
+    if base == os.path.basename(VAULT_FILE_NAME):
+        return b'vault'
+    raise ValueError('unknown data file')
+
+
+#------------------------------------------------------------------------------
+def encrypt_data_array(data, passphrase, role):
     '''encrypt a list of strings; returns the binary file payload'''
+    if role not in (b'otp', b'vault'):
+        raise ValueError('unknown data role')
     salt = os.urandom(SALT_LEN)
     nonce = os.urandom(NONCE_LEN)
     header = _PREFIX.pack(MAGIC, FORMAT_VERSION, SCRYPT_N_LOG2, SCRYPT_R, SCRYPT_P) + salt
@@ -197,7 +214,7 @@ def encrypt_data_array(data, passphrase):
         keystream = hmac_ctr_keystream(enc_key, nonce, len(plaintext))
         ciphertext = xor_bytes(plaintext, keystream)
         wipe_bytes(keystream)
-        tag = hmac.new(mac_key, header + nonce + ciphertext, hashlib.sha256).digest()
+        tag = hmac.new(mac_key, role + header + nonce + ciphertext, hashlib.sha256).digest()
     finally:
         wipe_bytes(enc_key)
         wipe_bytes(mac_key)
@@ -205,17 +222,24 @@ def encrypt_data_array(data, passphrase):
 
 
 #------------------------------------------------------------------------------
-def decrypt_data_array(blob, passphrase):
+def decrypt_data_array(blob, passphrase, role):
     '''decrypt a binary file payload to a list of strings'''
+    if role not in (b'otp', b'vault'):
+        raise ValueError('unknown data role')
     if len(blob) < _HEADER_LEN + NONCE_LEN + TAG_LEN:
         raise ValueError('file is too short')
 
     magic, version, n_log2, r, p = _PREFIX.unpack(blob[:_PREFIX.size])
     if magic != MAGIC:
         raise ValueError('not an mdata4 file')
-    if version != FORMAT_VERSION:
+    if version == FORMAT_VERSION:
+        legacy = False
+    elif version == LEGACY_FORMAT_VERSION:
+        legacy = True
+    else:
         raise ValueError('unsupported file version')
-    if n_log2 < 10 or n_log2 > 20 or r < 1 or p < 1:
+    # only the parameters this app writes; reject anything else before scrypt
+    if (n_log2, r, p) != (SCRYPT_N_LOG2, SCRYPT_R, SCRYPT_P):
         raise ValueError('unsupported kdf parameters')
 
     salt = blob[_PREFIX.size:_HEADER_LEN]
@@ -224,9 +248,12 @@ def decrypt_data_array(blob, passphrase):
     tag = blob[-TAG_LEN:]
     ciphertext = blob[_HEADER_LEN + NONCE_LEN:-TAG_LEN]
 
-    enc_key, mac_key = derive_keys(passphrase, salt, n_log2, r, p)
+    enc_key, mac_key = derive_keys(passphrase, salt, SCRYPT_N_LOG2, SCRYPT_R, SCRYPT_P)
     try:
-        expected = hmac.new(mac_key, header + nonce + ciphertext, hashlib.sha256).digest()
+        mac_input = header + nonce + ciphertext
+        if not legacy:
+            mac_input = role + mac_input
+        expected = hmac.new(mac_key, mac_input, hashlib.sha256).digest()
         if not hmac.compare_digest(expected, tag):
             raise ValueError('Decryption error!')
         keystream = hmac_ctr_keystream(enc_key, nonce, len(ciphertext))
@@ -278,23 +305,40 @@ def _mkstemp_0600(directory):
 #------------------------------------------------------------------------------
 def encrypt_array_and_write_file(data, file_name, passphrase):
     '''encrypt array and write to file'''
-    payload = encrypt_data_array(data, passphrase)
+    payload = encrypt_data_array(data, passphrase, file_role(file_name))
     write_bytes_atomic(file_name, payload)
 
 
 #------------------------------------------------------------------------------
+def _read_data_file(file_name):
+    '''read a data file; reject anything larger than 1 MiB before parsing'''
+    if os.path.getsize(file_name) > MAX_DATA_FILE_BYTES:
+        raise ValueError('File is too large.')
+    with open(file_name, 'rb') as handle:
+        blob = handle.read(MAX_DATA_FILE_BYTES + 1)
+    if len(blob) > MAX_DATA_FILE_BYTES:
+        raise ValueError('File is too large.')
+    return blob
+
+
+#------------------------------------------------------------------------------
 def decrypt_file(file_name, passphrase):
-    '''decrypt file, returning the data array'''
+    '''decrypt file, returning the data array. a v2 file is rewritten as v3.'''
     try:
-        with open(file_name, 'rb') as handle:
-            blob = handle.read()
+        blob = _read_data_file(file_name)
     except FileNotFoundError:
         print('File ' + file_name + ' not found')
         die(exit_code=1)
-    try:
-        return decrypt_data_array(blob, passphrase)
     except ValueError as exc:
         die(str(exc), exit_code=1)
+    try:
+        lines = decrypt_data_array(blob, passphrase, file_role(file_name))
+    except ValueError as exc:
+        die(str(exc), exit_code=1)
+    _, version, _, _, _ = _PREFIX.unpack(blob[:_PREFIX.size])
+    if version == LEGACY_FORMAT_VERSION:
+        encrypt_array_and_write_file(lines, file_name, passphrase)
+    return lines
 
 
 #------------------------------------------------------------------------------
@@ -324,13 +368,14 @@ def initialize_files(file_name_array, passphrase):
 
 #------------------------------------------------------------------------------
 def verify_existing_file(file_name_array, passphrase):
-    '''decrypt one existing file and wipe it, so a bad passphrase fails now'''
+    '''decrypt every existing file and wipe it, so a bad passphrase fails now'''
+    verified = False
     for name in file_name_array:
         if check_if_file_exists(name):
             load_lines(name, passphrase)
             release_lines()
-            return True
-    return False
+            verified = True
+    return verified
 
 
 #------------------------------------------------------------------------------
@@ -347,6 +392,25 @@ def totp_now(secret, digits=6, timestep=30):
 
 
 #------------------------------------------------------------------------------
+def sanitize_display(text, keep_tab=False, keep_newline=False):
+    '''drop C0 controls and DEL so printed text cannot drive the terminal.
+
+    tab and newline are kept only where they are ordinary whitespace.
+    '''
+    kept = []
+    for ch in text:
+        if ch == '\t' and keep_tab:
+            kept.append(ch)
+        elif ch == '\n' and keep_newline:
+            kept.append(ch)
+        elif ord(ch) < 0x20 or ch == '\x7f':
+            continue
+        else:
+            kept.append(ch)
+    return ''.join(kept)
+
+
+#------------------------------------------------------------------------------
 def print_otp_codes(file_name, passphrase):
     '''generates and prints otp codes'''
     data = load_lines(file_name, passphrase)
@@ -357,11 +421,12 @@ def print_otp_codes(file_name, passphrase):
         for entry in data:
             key_pair = entry.split(':')
             if len(key_pair) == 2:
+                name = sanitize_display(key_pair[0])
                 try:
-                    print(key_pair[0], totp_now(key_pair[1]))
+                    print(name, totp_now(key_pair[1]))
                 except Exception as exc:
                     print(f'An error occurred: {exc}')
-                    print('OTP error with ' + key_pair[0] + ' code')
+                    print('OTP error with ' + name + ' code')
             else:
                 print('WARN : malformed otp data.')
                 print('-Correct format-')
@@ -386,7 +451,7 @@ def print_search_results(file_name, passphrase, keyword):
                 found = True
                 print('------------------------------------')
                 for line in data[i:i + 7]:
-                    print(line)
+                    print(sanitize_display(line, keep_tab=True, keep_newline=True))
                 print('------------------------------------')
         if not found:
             print('No matches.')
@@ -423,7 +488,13 @@ def vim_stdin_argv(editor, extra_commands=None):
         'nested silent write! /dev/fd/3 | set nomodified'
     )
     argv = [
-        editor, '-n', '-i', 'NONE',
+        editor,
+        '--cmd', 'set nomodeline modelines=0',
+        '-u', 'NONE',
+        '-U', 'NONE',
+        '-N',
+        '--noplugin',
+        '-n', '-i', 'NONE',
         '-c', 'set noswapfile nobackup nowritebackup noundofile undolevels=-1',
         '-c', 'file mdata4-edit',
         '-c', 'set buftype=acwrite',
@@ -547,7 +618,7 @@ def edit_data_array(file_name, passphrase, extra_commands=None):
 
 #------------------------------------------------------------------------------
 def read_passphrase():
-    '''read the passphrase without echoing. confirm when creating a new vault.'''
+    '''read the passphrase without echoing. confirm when any data file is missing.'''
     try:
         first = getpass.getpass('Enter PassPhrase: ')
     except (EOFError, KeyboardInterrupt):
@@ -557,16 +628,17 @@ def read_passphrase():
         print('Passphrase cannot be empty.')
         sys.exit(1)
 
-    creating = (not check_if_file_exists(OTP_FILE_NAME)) and (
-        not check_if_file_exists(VAULT_FILE_NAME)
+    missing_file = (
+        not check_if_file_exists(OTP_FILE_NAME)
+        or not check_if_file_exists(VAULT_FILE_NAME)
     )
-    if creating:
+    if missing_file:
         try:
             second = getpass.getpass('Confirm PassPhrase: ')
         except (EOFError, KeyboardInterrupt):
             print()
             die(exit_code=1)
-        if not hmac.compare_digest(first, second):
+        if not hmac.compare_digest(first.encode('utf-8'), second.encode('utf-8')):
             print('Passphrases do not match.')
             sys.exit(1)
 
@@ -583,8 +655,8 @@ def main():
 
     os.system('clear')
 
+    verify_existing_file([OTP_FILE_NAME, VAULT_FILE_NAME], _passphrase)
     initialize_files([OTP_FILE_NAME, VAULT_FILE_NAME], _passphrase)
-    verify_existing_file([VAULT_FILE_NAME, OTP_FILE_NAME], _passphrase)
 
     while True:
         os.system('clear')
