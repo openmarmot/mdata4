@@ -3,3 +3,13 @@ mdata4 change log
 ----------------------------------
 Aug 17 2026
 - new project, successor to mdata3
+
+----------------------------------
+Dec 14 2026
+- 4.4: check every existing data file before creating a missing one; confirm the passphrase when any file is missing
+- start vim with no vimrc, plugins, or modelines
+- accept only scrypt n_log2=16 r=8 p=1
+- strip terminal control characters from printed names and vault lines
+- format v3 binds otp/vault into the MAC; v2 files migrate on unlock
+- compare passphrases as UTF-8 bytes
+- reject data files larger than 1 MiB
