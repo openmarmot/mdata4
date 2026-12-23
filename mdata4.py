@@ -453,6 +453,7 @@ def print_search_results(file_name, passphrase, keyword):
                 for line in data[i:i + 7]:
                     print(sanitize_display(line, keep_tab=True, keep_newline=True))
                 print('------------------------------------')
+                break
         if not found:
             print('No matches.')
     finally:

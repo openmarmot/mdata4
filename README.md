@@ -11,7 +11,7 @@ First run asks for a passphrase twice and creates `data_otp` and `data_vault` ne
 
 ```
 1  generate OTP codes     (lines are name:secret)
-2  search the vault       (matching line + next six)
+2  search the vault       (first match + next six)
 3  edit OTP pairs in vim
 4  edit vault in vim
 e  exit
