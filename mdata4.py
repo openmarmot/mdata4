@@ -35,7 +35,7 @@ import time
 path_to_editor = '/usr/bin/vim'
 
 # version number to make it easier to tell what code version you are running
-mdata_version = 4.4
+mdata_version = 4.5
 
 
 

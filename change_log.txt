@@ -16,4 +16,4 @@ Dec 14 2026
 
 ----------------------------------
 Dec 22 2026
-- search secret vault now shows only the first match plus the next 6 lines
+- 4.5: search secret vault now shows only the first match plus the next 6 lines
