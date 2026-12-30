@@ -17,3 +17,7 @@ Dec 14 2026
 ----------------------------------
 Dec 22 2026
 - 4.5: search secret vault now shows only the first match plus the next 6 lines
+
+----------------------------------
+Dec 29 2026
+- 4.6: clear the screen and scrollback on timeout and other lock/exit paths
