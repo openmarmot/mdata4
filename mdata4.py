@@ -25,6 +25,7 @@ import hmac
 import json
 import os
 import select
+import signal
 import struct
 import subprocess
 import sys
@@ -35,7 +36,7 @@ import time
 path_to_editor = '/usr/bin/vim'
 
 # version number to make it easier to tell what code version you are running
-mdata_version = 4.5
+mdata_version = 4.6
 
 
 
@@ -97,22 +98,35 @@ def wipe_lines(lines):
 
 
 #------------------------------------------------------------------------------
+def clear_screen():
+    '''clear the visible screen and the terminal scrollback'''
+    try:
+        # home, erase visible screen, erase scrollback
+        sys.stdout.write('\033[H\033[2J\033[3J')
+        sys.stdout.flush()
+    except OSError:
+        pass
+
+
+#------------------------------------------------------------------------------
 def die(message=None, exit_code=0):
-    '''wipe secrets, optionally print a message, and exit'''
+    '''wipe secrets, clear the screen, optionally print a message, and exit'''
     global _passphrase, _open_lines
     wipe_lines(_open_lines)
     _open_lines = None
     wipe_bytes(_passphrase)
     _passphrase = None
+    clear_screen()
+    if message:
+        print(message)
     if exit_code == 0:
-        os.system('clear')
-        if message:
-            print(message)
         print('Please close this console for security. Goodbye!')
-    else:
-        if message:
-            print(message)
     sys.exit(exit_code)
+
+
+#------------------------------------------------------------------------------
+def _on_signal(signum, frame):
+    die()
 
 
 #------------------------------------------------------------------------------
@@ -121,7 +135,10 @@ def get_input_with_timeout(prompt, timeout):
     print(prompt, end='', flush=True)
     ready, _, _ = select.select([sys.stdin], [], [], timeout)
     if ready:
-        return sys.stdin.readline().rstrip('\r\n')
+        line = sys.stdin.readline()
+        if line == '':
+            die()
+        return line.rstrip('\r\n')
     return None
 
 
@@ -327,8 +344,7 @@ def decrypt_file(file_name, passphrase):
     try:
         blob = _read_data_file(file_name)
     except FileNotFoundError:
-        print('File ' + file_name + ' not found')
-        die(exit_code=1)
+        die('File ' + file_name + ' not found', exit_code=1)
     except ValueError as exc:
         die(str(exc), exit_code=1)
     try:
@@ -626,8 +642,7 @@ def read_passphrase():
         print()
         die(exit_code=1)
     if first == '':
-        print('Passphrase cannot be empty.')
-        sys.exit(1)
+        die('Passphrase cannot be empty.', exit_code=1)
 
     missing_file = (
         not check_if_file_exists(OTP_FILE_NAME)
@@ -640,8 +655,7 @@ def read_passphrase():
             print()
             die(exit_code=1)
         if not hmac.compare_digest(first.encode('utf-8'), second.encode('utf-8')):
-            print('Passphrases do not match.')
-            sys.exit(1)
+            die('Passphrases do not match.', exit_code=1)
 
     return bytearray(first.encode('utf-8'))
 
@@ -654,13 +668,13 @@ def main():
     print(f'    Marmot Data {mdata_version}')
     _passphrase = read_passphrase()
 
-    os.system('clear')
+    clear_screen()
 
     verify_existing_file([OTP_FILE_NAME, VAULT_FILE_NAME], _passphrase)
     initialize_files([OTP_FILE_NAME, VAULT_FILE_NAME], _passphrase)
 
     while True:
-        os.system('clear')
+        clear_screen()
         print('===================================')
         print(f'    Marmot Data {mdata_version}')
         print('    e - Exit')
@@ -686,6 +700,8 @@ def main():
 
 #------------------------------------------------------------------------------
 if __name__ == '__main__':
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGHUP, _on_signal)
     try:
         main()
     except KeyboardInterrupt:
