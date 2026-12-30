@@ -344,8 +344,7 @@ def decrypt_file(file_name, passphrase):
     try:
         blob = _read_data_file(file_name)
     except FileNotFoundError:
-        print('File ' + file_name + ' not found')
-        die(exit_code=1)
+        die('File ' + file_name + ' not found', exit_code=1)
     except ValueError as exc:
         die(str(exc), exit_code=1)
     try:
